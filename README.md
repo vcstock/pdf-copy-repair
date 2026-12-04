@@ -1,6 +1,6 @@
 # PDF 中文复制修复
 
-[**直接下载 Windows EXE v3（64 位）**](https://github.com/vcstock/pdf-copy-repair/releases/download/v3/PDF-Copy-Repair-v3.exe)
+[**直接下载 Windows EXE v4（64 位）**](https://github.com/vcstock/pdf-copy-repair/releases/download/v4/PDF-Copy-Repair-v4.exe)
 
 Windows 离线工具，尝试恢复 PDF 中复制后显示为方格、乱码或错字的中文。程序使用本地 OCR 推断字符，修复支持的字体的 Unicode 映射，并逐页校验修复前后的渲染像素。输出为独立 PDF。
 
