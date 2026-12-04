@@ -1,6 +1,6 @@
 """Repair Identity-H TrueType text mappings with local OCR.
 
-Install with: python -m pip install "PyMuPDF>=1.23.16" pikepdf rapidocr_onnxruntime
+Install with: python -m pip install "PyMuPDF>=1.23.16" pikepdf fonttools rapidocr_onnxruntime
 Example: python scripts/repair_pdf_copy.py input.pdf sample.pdf --pages 1-2 --expect 1:可持续
 """
 
@@ -10,10 +10,12 @@ from io import BytesIO
 from math import ceil, isfinite
 from pathlib import Path
 import re
+import unicodedata
 
 import fitz
 import pikepdf
 from PIL import Image, ImageOps
+from fontTools.ttLib import TTFont, TTLibError
 from rapidocr_onnxruntime import RapidOCR
 
 
@@ -29,16 +31,43 @@ def existing_map(doc, xref):
     if kind != "xref":
         return None
     data = doc.xref_stream(reference(value))
-    if re.search(rb"\b(?:beginbfrange|usecmap)\b", data):
+    data = re.sub(rb"%[^\r\n]*", b"", data)
+    if re.search(rb"\busecmap\b", data):
         return None
     mapping = {}
-    for block in re.findall(rb"beginbfchar(.*?)endbfchar", data, re.S):
-        block = re.sub(rb"%[^\r\n]*", b"", block)
-        pairs = re.findall(rb"<([0-9a-fA-F]{4})>\s*<([0-9a-fA-F]+)>", block)
-        if re.sub(rb"<[0-9a-fA-F]{4}>\s*<[0-9a-fA-F]+>", b"", block).strip():
-            return None
-        for code, chars in pairs:
-            mapping[int(code, 16)] = bytes.fromhex(chars.decode()).decode("utf-16-be")
+    entries = {
+        b"bfchar": rb"<([0-9a-fA-F]{4})>\s*<([0-9a-fA-F]+)>",
+        b"bfrange": rb"<([0-9a-fA-F]{4})>\s*<([0-9a-fA-F]{4})>\s*(<[^<>]+>|\[[^\[\]]*\])",
+    }
+    try:
+        for section, pattern in entries.items():
+            for block in re.findall(b"begin" + section + rb"(.*?)end" + section, data, re.S):
+                if re.sub(pattern, b"", block).strip():
+                    return None
+                for row in re.findall(pattern, block):
+                    start = int(row[0], 16)
+                    if section == b"bfchar":
+                        targets = [bytes.fromhex(row[1].decode("ascii"))]
+                    else:
+                        count = int(row[1], 16) - start + 1
+                        if count <= 0:
+                            return None
+                        dest = row[2]
+                        if dest.startswith(b"["):
+                            if re.sub(rb"<[0-9a-fA-F]+>", b"", dest[1:-1]).strip():
+                                return None
+                            targets = [bytes.fromhex(item.decode("ascii"))
+                                       for item in re.findall(rb"<([0-9a-fA-F]+)>", dest)]
+                            if len(targets) != count:
+                                return None
+                        else:
+                            target = bytes.fromhex(dest[1:-1].decode("ascii"))
+                            first = int.from_bytes(target, "big")
+                            targets = [(first + i).to_bytes(len(target), "big") for i in range(count)]
+                    for code, chars in enumerate(targets, start):
+                        mapping[code] = chars.decode("utf-16-be")
+    except (UnicodeError, ValueError, OverflowError):
+        return None
     return mapping or None
 
 
@@ -91,9 +120,45 @@ def recognize_crop(ocr, pixmap):
     return ocr(pixmap.tobytes("png"), use_det=False, use_cls=False)
 
 
+def digits_or_punctuation(text):
+    return bool(text) and all(char.isdecimal() or unicodedata.category(char).startswith("P")
+                              for char in text)
+
+
+def embedded_font_info(doc, xref):
+    """Only use unique Unicode assignments from the actual embedded font."""
+    _, _, _, data = doc.extract_font(xref)
+    if not data:
+        return None, {}
+    name = None
+    try:
+        reverse = defaultdict(set)
+        with TTFont(BytesIO(data), lazy=True) as font:
+            if "name" in font:
+                name = font["name"].getDebugName(6)
+            if "cmap" not in font:
+                return name, {}
+            for table in font["cmap"].tables:
+                if table.isUnicode():
+                    for codepoint, glyph_name in table.cmap.items():
+                        glyph = font.getGlyphID(glyph_name)
+                        if glyph and codepoint <= 0x10FFFF:
+                            reverse[glyph].add(unicodedata.normalize("NFC", chr(codepoint)))
+        return name, {glyph: next(iter(chars)) for glyph, chars in reverse.items()
+                      if len(chars) == 1 and digits_or_punctuation(next(iter(chars)))}
+    except (RuntimeError, ValueError, TTLibError, KeyError):
+        return name, {}
+
+
+def unknown(text):
+    return text == "\ufffd" or not text.strip()
+
+
 def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
     maps = {}
     evidence = defaultdict(lambda: defaultdict(set))
+    symbols = {}
+    font_info = {}
     occurrences = defaultdict(list)
     for page in doc:
         label = f"识别原文第 {first + page.number} 页（{page.number + 1}/{len(doc)}）"
@@ -101,8 +166,14 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
         if page.rotation:
             continue
         fonts = defaultdict(set)
-        for xref, _, _, base, *_ in page.get_fonts(full=True):
+        for xref, _, kind, base, *_ in page.get_fonts(full=True):
             fonts[re.sub(r"^[A-Z]{6}\+", "", base)].add(xref)
+            if kind == "Type0":
+                if xref not in font_info:
+                    font_info[xref] = embedded_font_info(doc, xref)
+                alias, _ = font_info[xref]
+                if alias:
+                    fonts[re.sub(r"^[A-Z]{6}\+", "", alias)].add(xref)
 
         spans = page.get_texttrace()
         for index, span in enumerate(spans):
@@ -116,13 +187,18 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
             xref = next(iter(refs))
             if xref not in maps:
                 maps[xref] = existing_map(doc, xref) if identity_font(doc, xref) else None
+                if maps[xref] is not None:
+                    symbols[xref] = font_info.get(xref, (None, {}))[1]
             mapping = maps[xref]
             if mapping is None or span["type"] != 0 or span["dir"][0] < 0.999:
                 continue
             glyphs = [glyph for _, glyph, _, _ in span["chars"]]
             if not glyphs or any(not 0 < glyph <= 65535 for glyph in glyphs):
                 continue
-            missing = [glyph for glyph in glyphs if mapping.get(glyph, "\ufffd") == "\ufffd"]
+            missing = [glyph for glyph in glyphs if unknown(mapping.get(glyph, "\ufffd"))]
+            for glyph in missing:
+                if glyph in symbols[xref]:
+                    evidence[xref, glyph][symbols[xref][glyph]].add(tuple(glyphs))
             occurrences[page.number].extend((xref, glyph) for glyph in missing)
             if not missing and not recheck:
                 continue
@@ -141,17 +217,24 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
             if not result or len(result) != 1:
                 continue
             recognized, score = result[0]
-            chars = list(recognized.replace(" ", ""))
-            if score < minimum or len(chars) != len(glyphs):
+            chars = [char for char in recognized if not char.isspace()]
+            aligned = glyphs
+            if len(chars) != len(glyphs):
+                aligned = [glyph for glyph in glyphs if not mapping.get(glyph, "\ufffd").isspace()]
+            if score < minimum or len(chars) != len(aligned):
                 continue
             # Existing Unicode values anchor alignment where they are available.
-            if not recheck and any(mapping.get(glyph, "\ufffd") not in ("\ufffd", char)
-                   for glyph, char in zip(glyphs, chars)):
+            if not recheck and any(not unknown(mapping.get(glyph, "\ufffd"))
+                   and mapping[glyph] != char
+                   for glyph, char in zip(aligned, chars)):
                 continue
-            for glyph, char in zip(glyphs, chars):
-                if mapping.get(glyph, "\ufffd") == "\ufffd" or score >= 0.88:
+            for glyph, char in zip(aligned, chars):
+                if glyph in symbols[xref]:
+                    continue
+                old = mapping.get(glyph, "\ufffd")
+                if not digits_or_punctuation(old) and (old == "\ufffd" or score >= 0.88):
                     evidence[xref, glyph][char].add(tuple(glyphs))
-    return maps, evidence, occurrences
+    return maps, evidence, occurrences, symbols
 
 
 def repair(source, output, first, last, minimum, font_pattern, expected,
@@ -165,7 +248,7 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
         sample.select(list(range(first - 1, last)))
         notify("正在加载本地 OCR 模型…")
         ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2, print_verbose=False)
-        maps, evidence, occurrences = collect_evidence(
+        maps, evidence, occurrences, symbols = collect_evidence(
             sample, ocr, minimum, font_pattern, recheck, first, progress
         )
         fixed = set()
@@ -179,7 +262,9 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
                     continue
                 char, contexts = next(iter(readings.items()))
                 old = mapping.get(glyph, "\ufffd")
-                if old == "\ufffd" or (recheck and old != char and len(contexts) >= 2):
+                if old == "\ufffd" or (old.isspace() and glyph in symbols.get(xref, {})) or (
+                    recheck and old != char and len(contexts) >= 2 and not digits_or_punctuation(old)
+                ):
                     additions[glyph] = char
             if not additions:
                 continue
@@ -231,7 +316,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--pages", default="1-2", help="Source page range, inclusive and 1-based.")
+    parser.add_argument("--pages", default="", help="1-based inclusive page range. Defaults to all pages.")
     parser.add_argument("--min-score", type=float, default=0.88)
     parser.add_argument("--font", default=".", help="Regular expression for the PDF font name.")
     parser.add_argument("--recheck", action="store_true", help="Check existing mappings for wrong characters.")
@@ -239,11 +324,11 @@ def main():
     args = parser.parse_args()
     try:
         first_text, _, last_text = args.pages.partition("-")
-        first, last = int(first_text), int(last_text or first_text)
+        first, last = (int(first_text), int(last_text or first_text)) if first_text else (1, None)
         expected = [(int(page), phrase) for page, phrase in
                     (item.split(":", 1) for item in args.expect)]
         if not 0 <= args.min_score <= 1 or any(
-            not first <= page <= last or not phrase.strip() for page, phrase in expected
+            page < first or (last is not None and page > last) or not phrase.strip() for page, phrase in expected
         ):
             raise ValueError("Invalid score or expected text outside sample range.")
         repair(args.source, args.output, first, last, args.min_score, re.compile(args.font), expected, recheck=args.recheck)
