@@ -9,15 +9,17 @@ from collections import defaultdict
 from contextlib import ExitStack
 from io import BytesIO
 from math import ceil, isfinite
+import os
 from pathlib import Path
 import re
+import sys
 from struct import error as StructError
 import unicodedata
 
 import fitz
 import pikepdf
 from PIL import Image, ImageOps
-from fontTools.ttLib import TTFont, TTLibError
+from fontTools.ttLib import TTCollection, TTFont, TTLibError
 from rapidocr_onnxruntime import RapidOCR
 
 
@@ -168,35 +170,120 @@ def reference_mappings(doc, xref, references):
                 if font["head"].unitsPerEm != subset["head"].unitsPerEm:
                     continue
                 glyphs = font["glyf"]
+                blank_spaces = []
+                matches = 0
                 for index, (name, char) in reverse.items():
                     if index >= len(subset_order):
                         continue
-                    embedded = subset_glyphs[subset_order[index]]
-                    if not embedded.numberOfContours:
-                        continue
+                    subset_name = subset_order[index]
+                    embedded = subset_glyphs[subset_name]
                     reference = glyphs[name]
+                    if not embedded.numberOfContours:
+                        if char == " " and not reference.numberOfContours:
+                            advance = subset["hmtx"][subset_name][0]
+                            if advance > 0 and advance == font["hmtx"][name][0]:
+                                blank_spaces.append(index)
+                        continue
                     points, endpoints, flags = embedded.getCoordinates(subset_glyphs)
                     other_points, other_endpoints, other_flags = reference.getCoordinates(glyphs)
-                    if points == other_points and endpoints == other_endpoints and flags == other_flags:
+                    if (points == other_points and endpoints == other_endpoints
+                            and [flag & 1 for flag in flags] == [flag & 1 for flag in other_flags]):
+                        matches += 1
                         candidates[index].add(char)
+                if matches >= 3:
+                    for index in blank_spaces:
+                        candidates[index].add(" ")
             return {index: next(iter(chars)) for index, chars in candidates.items() if len(chars) == 1}
     except (RuntimeError, ValueError, TTLibError, KeyError, StructError):
         return {}
+
+
+def make_reference(font):
+    if "glyf" not in font or "head" not in font:
+        return None
+    by_index = defaultdict(set)
+    for code, name in (font.getBestCmap() or {}).items():
+        char = unicodedata.normalize("NFC", chr(code))
+        if char.isspace():
+            char = " "
+        if char == " " or not unknown(char):
+            by_index[font.getGlyphID(name)].add((name, char))
+    return font, {index: next(iter(chars)) for index, chars in by_index.items() if len(chars) == 1}
+
+
+def font_key(name):
+    return re.sub(r"[^\w]|_", "", re.sub(r"^[A-Z]{6}\+", "", name)).casefold()
+
+
+class LocalFonts:
+    def __init__(self, stack):
+        self.stack = stack
+        self.index = defaultdict(set)
+        self.references = {}
+        if sys.platform != "win32":
+            return
+        import winreg
+
+        system_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        local_data = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+        user_fonts = local_data / "Microsoft" / "Windows" / "Fonts"
+        app_fonts = local_data / "PDFCopyRepair" / "fonts"
+        paths = {path for directory in (system_fonts, user_fonts, app_fonts) if directory.is_dir()
+                 for path in directory.iterdir() if path.suffix.lower() in (".ttf", ".ttc")}
+        registry_path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+        for hive, directory in ((winreg.HKEY_LOCAL_MACHINE, system_fonts),
+                                (winreg.HKEY_CURRENT_USER, user_fonts)):
+            try:
+                with winreg.OpenKey(hive, registry_path) as key:
+                    for index in range(winreg.QueryInfoKey(key)[1]):
+                        _, filename, kind = winreg.EnumValue(key, index)
+                        if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                            path = directory / os.path.expandvars(filename)
+                            if path.suffix.lower() in (".ttf", ".ttc") and path.is_file():
+                                paths.add(path)
+            except OSError:
+                continue
+        for path in sorted(paths):
+            try:
+                if path.suffix.lower() == ".ttc":
+                    with TTCollection(path, lazy=True) as collection:
+                        for index, font in enumerate(collection.fonts):
+                            self.add_names(font, path, index)
+                else:
+                    with TTFont(path, lazy=True) as font:
+                        self.add_names(font, path, -1)
+            except (OSError, ValueError, RuntimeError, TTLibError, KeyError, StructError):
+                continue
+
+    def add_names(self, font, path, index):
+        if "name" in font:
+            for name_id in (4, 6):
+                name = font["name"].getDebugName(name_id)
+                if name:
+                    self.index[font_key(name)].add((path, index))
+
+    def find(self, *names):
+        matches = {item for name in names if name for item in self.index[font_key(name)]}
+        for path, index in sorted(matches):
+            key = path, index
+            if key not in self.references:
+                try:
+                    font = self.stack.enter_context(TTFont(path, fontNumber=index, lazy=True))
+                    self.references[key] = make_reference(font)
+                except (OSError, ValueError, RuntimeError, TTLibError, KeyError, StructError):
+                    self.references[key] = None
+            if self.references[key] is not None:
+                yield self.references[key]
 
 
 def load_references(stack, paths):
     references = []
     for path in paths:
         font = stack.enter_context(TTFont(path, lazy=True))
-        if "glyf" not in font or "head" not in font:
+        reference_font = make_reference(font)
+        if reference_font is None:
             raise ValueError(f"Reference font must contain TrueType outlines: {path}")
-        by_index = defaultdict(set)
-        for code, name in (font.getBestCmap() or {}).items():
-            char = unicodedata.normalize("NFC", chr(code))
-            if not unknown(char):
-                by_index[font.getGlyphID(name)].add((name, char))
-        references.append((font, {index: next(iter(chars)) for index, chars in by_index.items()
-                                  if len(chars) == 1}))
+        references.append(reference_font)
     return references
 
 
@@ -225,11 +312,13 @@ def text_lines(span):
         yield {**span, "chars": group, "bbox": bounds}
 
 
-def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, references):
+def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, references, local_fonts):
     maps = {}
     evidence = defaultdict(lambda: defaultdict(set))
     symbols = {}
     font_info = {}
+    font_names = {}
+    verified = {}
     occurrences = defaultdict(list)
     for page in doc:
         label = f"识别原文第 {first + page.number} 页（{page.number + 1}/{len(doc)}）"
@@ -243,6 +332,7 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, 
                 if xref not in font_info:
                     font_info[xref] = embedded_font_info(doc, xref)
                 alias, _ = font_info[xref]
+                font_names[xref] = (base, alias)
                 if alias:
                     fonts[re.sub(r"^[A-Z]{6}\+", "", alias)].add(xref)
 
@@ -259,9 +349,9 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, 
             if xref not in maps:
                 maps[xref] = existing_map(doc, xref) if identity_font(doc, xref) else None
                 if maps[xref] is not None:
-                    symbols[xref] = font_info.get(xref, (None, {}))[1] | reference_mappings(
-                        doc, xref, references
-                    )
+                    found = list(local_fonts.find(*font_names.get(xref, ())))
+                    verified[xref] = reference_mappings(doc, xref, [*references, *found])
+                    symbols[xref] = font_info.get(xref, (None, {}))[1] | verified[xref]
             mapping = maps[xref]
             if mapping is None or span["type"] != 0 or span["dir"][0] < 0.999:
                 continue
@@ -269,9 +359,11 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, 
             if not glyphs or any(not 0 < glyph <= 65535 for glyph in glyphs):
                 continue
             missing = [glyph for glyph in glyphs if unknown(mapping.get(glyph, "\ufffd"))]
-            for glyph in missing:
-                if glyph in symbols[xref]:
-                    evidence[xref, glyph][symbols[xref][glyph]].add(tuple(glyphs))
+            for glyph in set(glyphs) & symbols[xref].keys():
+                char = symbols[xref][glyph]
+                if glyph in missing or (recheck and glyph in verified[xref]
+                                        and len(mapping.get(glyph, "")) == 1):
+                    evidence[xref, glyph][char].add(tuple(glyphs))
             occurrences[page.number].extend((xref, glyph) for glyph in missing)
             if not recheck and all(glyph in symbols[xref] for glyph in missing):
                 continue
@@ -296,7 +388,8 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, 
             chars = [char for char in recognized if not char.isspace()]
             aligned = glyphs
             if len(chars) != len(glyphs):
-                aligned = [glyph for glyph in glyphs if not mapping.get(glyph, "\ufffd").isspace()]
+                aligned = [glyph for glyph in glyphs
+                           if not symbols[xref].get(glyph, mapping.get(glyph, "\ufffd")).isspace()]
             if score < minimum or len(chars) != len(aligned):
                 continue
             # Existing Unicode values anchor alignment where they are available.
@@ -305,12 +398,12 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, 
                    for glyph, char in zip(aligned, chars)):
                 continue
             for glyph, char in zip(aligned, chars):
-                if glyph in symbols[xref]:
+                if glyph in symbols[xref] or unknown(char):
                     continue
                 old = mapping.get(glyph, "\ufffd")
                 if not digits_or_punctuation(old) and (unknown(old) or score >= 0.88):
                     evidence[xref, glyph][char].add(tuple(glyphs))
-    return maps, evidence, occurrences, symbols
+    return maps, evidence, occurrences, symbols, verified
 
 
 def repair(source, output, first, last, minimum, font_pattern, expected,
@@ -327,8 +420,10 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
         ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2, print_verbose=False)
         with ExitStack() as stack:
             references = load_references(stack, reference_fonts)
-            maps, evidence, occurrences, symbols = collect_evidence(
-                sample, ocr, minimum, font_pattern, recheck, first, progress, references
+            notify("正在匹配本机字体…")
+            local_fonts = LocalFonts(stack)
+            maps, evidence, occurrences, symbols, verified = collect_evidence(
+                sample, ocr, minimum, font_pattern, recheck, first, progress, references, local_fonts
             )
         fixed = set()
         updates = {}
@@ -341,8 +436,10 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
                     continue
                 char, contexts = next(iter(readings.items()))
                 old = mapping.get(glyph, "\ufffd")
-                if (unknown(old) and not old.isspace()) or (old.isspace() and glyph in symbols.get(xref, {})) or (
-                    recheck and old != char and len(contexts) >= 2 and not digits_or_punctuation(old)
+                trusted = glyph in verified.get(xref, {})
+                if old != char and (
+                    (unknown(old) and (not old.isspace() or glyph in symbols.get(xref, {})))
+                    or (recheck and (trusted or (len(contexts) >= 2 and not digits_or_punctuation(old))))
                 ):
                     additions[glyph] = char
             if not additions:
