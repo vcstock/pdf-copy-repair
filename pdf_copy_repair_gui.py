@@ -66,7 +66,8 @@ def configure_taskbar(root):
     release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(methods[2])
     format_id = guid.from_buffer_copy(UUID("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3").bytes_le)
     try:
-        for identifier, text in [(2, f'"{sys.executable}"'), (4, root.title()), (5, app_id)]:
+        for identifier, text in [(2, f'"{sys.executable}"'), (3, f"{sys.executable},0"),
+                                 (4, root.title()), (5, app_id)]:
             key = PropertyKey(format_id, identifier)
             value = StringValue(31, (0, 0, 0), text, None)  # VT_LPWSTR
             if set_value(store, ctypes.byref(key), ctypes.byref(value)) != 0:
@@ -78,6 +79,9 @@ def configure_taskbar(root):
 def main(initial_pdf=None):
     root = tk.Tk()
     root.title("PDF 中文复制修复")
+    icon = Path(__file__).with_name("pdf_copy_repair.ico")
+    if sys.platform == "win32" and icon.is_file():
+        root.iconbitmap(default=str(icon))
     root.minsize(660, 300)
     root.option_add("*Font", ("Microsoft YaHei UI", 10))
     panel = ttk.Frame(root, padding=20)
