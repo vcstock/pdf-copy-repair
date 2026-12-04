@@ -15,11 +15,12 @@ AD_TEXT = "经济管理文库-研究报告 · 企业管理 · 论文资料"
 AD_URL = "https://hy.chnmc.com/"
 
 
-def run_repair(source, output, first, last, recheck, notify, expected=(), progress=lambda value, message: None):
+def run_repair(source, output, first, last, recheck, notify, expected=(),
+               progress=lambda value, message: None, reference_fonts=()):
     from repair_pdf_copy import repair
 
     return repair(source, output, first, last, 0.79, re.compile("."), expected,
-                  recheck=recheck, notify=notify, progress=progress)
+                  recheck=recheck, notify=notify, progress=progress, reference_fonts=reference_fonts)
 
 
 def available_output(source):
@@ -92,6 +93,7 @@ def main(initial_pdf=None):
     status = tk.StringVar(value="请选择一个 PDF 文件。")
     events = queue.Queue()
     automatic_output = None
+    reference_fonts = ()
 
     def load_pdf(path):
         nonlocal automatic_output
@@ -130,6 +132,24 @@ def main(initial_pdf=None):
     ttk.Checkbutton(panel, text="检查复制出来的错字和乱码", variable=recheck).grid(
         row=3, column=1, columnspan=2, sticky="w", padx=10, pady=5
     )
+
+    def choose_reference_fonts():
+        nonlocal reference_fonts
+        selected = filedialog.askopenfilenames(
+            title="选择与 PDF 内嵌字体对应的 TTF（可选）",
+            filetypes=[("TrueType 字体", "*.ttf")], parent=root,
+        )
+        if selected:
+            reference_fonts = tuple(Path(path) for path in selected)
+            font_button.configure(text=f"参考字体（{len(reference_fonts)}）")
+        elif reference_fonts and messagebox.askyesno(
+            "参考字体", "清除已选参考字体？", parent=root
+        ):
+            reference_fonts = ()
+            font_button.configure(text="参考字体…")
+
+    font_button = ttk.Button(panel, text="参考字体…", command=choose_reference_fonts)
+    font_button.grid(row=3, column=2, sticky="e", pady=5)
 
     def poll():
         while not events.empty():
@@ -172,13 +192,15 @@ def main(initial_pdf=None):
             automatic_output = dst
             output.set(str(dst))
         inspect_existing = recheck.get()
+        selected_fonts = reference_fonts
 
         def worker():
             try:
                 result = run_repair(src, dst, first, last, inspect_existing,
                                     lambda event: events.put(("status", event)),
                                     progress=lambda value, message:
-                                    events.put(("progress", (value, message))))
+                                    events.put(("progress", (value, message))),
+                                    reference_fonts=selected_fonts)
             except Exception as error:
                 events.put(("error", str(error)))
             else:

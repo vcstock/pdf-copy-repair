@@ -6,6 +6,7 @@ Example: python scripts/repair_pdf_copy.py input.pdf sample.pdf --pages 1-2 --ex
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 from io import BytesIO
 from math import ceil, isfinite
 from pathlib import Path
@@ -151,11 +152,80 @@ def embedded_font_info(doc, xref):
         return name, {}
 
 
+def reference_mappings(doc, xref, references):
+    """Accept a reference character only when the original glyph outline matches."""
+    data = doc.extract_font(xref)[3]
+    if not data or not references:
+        return {}
+    try:
+        with TTFont(BytesIO(data), lazy=True) as subset:
+            if "glyf" not in subset or "head" not in subset:
+                return {}
+            subset_glyphs = subset["glyf"]
+            subset_order = subset.getGlyphOrder()
+            candidates = defaultdict(set)
+            for font, reverse in references:
+                if font["head"].unitsPerEm != subset["head"].unitsPerEm:
+                    continue
+                glyphs = font["glyf"]
+                for index, (name, char) in reverse.items():
+                    if index >= len(subset_order):
+                        continue
+                    embedded = subset_glyphs[subset_order[index]]
+                    if not embedded.numberOfContours:
+                        continue
+                    reference = glyphs[name]
+                    points, endpoints, flags = embedded.getCoordinates(subset_glyphs)
+                    other_points, other_endpoints, other_flags = reference.getCoordinates(glyphs)
+                    if points == other_points and endpoints == other_endpoints and flags == other_flags:
+                        candidates[index].add(char)
+            return {index: next(iter(chars)) for index, chars in candidates.items() if len(chars) == 1}
+    except (RuntimeError, ValueError, TTLibError, KeyError, StructError):
+        return {}
+
+
+def load_references(stack, paths):
+    references = []
+    for path in paths:
+        font = stack.enter_context(TTFont(path, lazy=True))
+        if "glyf" not in font or "head" not in font:
+            raise ValueError(f"Reference font must contain TrueType outlines: {path}")
+        by_index = defaultdict(set)
+        for code, name in (font.getBestCmap() or {}).items():
+            char = unicodedata.normalize("NFC", chr(code))
+            if not unknown(char):
+                by_index[font.getGlyphID(name)].add((name, char))
+        references.append((font, {index: next(iter(chars)) for index, chars in by_index.items()
+                                  if len(chars) == 1}))
+    return references
+
+
 def unknown(text):
-    return text == "\ufffd" or not text.strip()
+    return not text.strip() or any(char == "\ufffd" or unicodedata.category(char) in ("Co", "Cc")
+                                   for char in text)
 
 
-def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
+def text_lines(span):
+    """MuPDF text traces may place an entire paragraph in one span."""
+    groups = []
+    for character in span["chars"]:
+        x, y = character[2]
+        if not groups or abs(y - groups[-1][0][2][1]) > 0.2 * span["size"] or (
+            x < groups[-1][-1][2][0] - 0.5 * span["size"]
+        ):
+            groups.append([])
+        groups[-1].append(character)
+    if len(groups) <= 1:
+        yield span
+        return
+    for group in groups:
+        bounds = fitz.Rect(group[0][3])
+        for character in group[1:]:
+            bounds |= fitz.Rect(character[3])
+        yield {**span, "chars": group, "bbox": bounds}
+
+
+def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, references):
     maps = {}
     evidence = defaultdict(lambda: defaultdict(set))
     symbols = {}
@@ -176,7 +246,7 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
                 if alias:
                     fonts[re.sub(r"^[A-Z]{6}\+", "", alias)].add(xref)
 
-        spans = page.get_texttrace()
+        spans = [line for span in page.get_texttrace() for line in text_lines(span)]
         for index, span in enumerate(spans):
             if index % 5 == 0:
                 progress(90 * (page.number + index / len(spans)) / len(doc),
@@ -189,7 +259,9 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
             if xref not in maps:
                 maps[xref] = existing_map(doc, xref) if identity_font(doc, xref) else None
                 if maps[xref] is not None:
-                    symbols[xref] = font_info.get(xref, (None, {}))[1]
+                    symbols[xref] = font_info.get(xref, (None, {}))[1] | reference_mappings(
+                        doc, xref, references
+                    )
             mapping = maps[xref]
             if mapping is None or span["type"] != 0 or span["dir"][0] < 0.999:
                 continue
@@ -201,7 +273,10 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
                 if glyph in symbols[xref]:
                     evidence[xref, glyph][symbols[xref][glyph]].add(tuple(glyphs))
             occurrences[page.number].extend((xref, glyph) for glyph in missing)
-            if not missing and not recheck:
+            if not recheck and all(glyph in symbols[xref] for glyph in missing):
+                continue
+
+            if glyphs and all(glyph in symbols[xref] for glyph in glyphs):
                 continue
 
             rect = fitz.Rect(span["bbox"])
@@ -233,13 +308,14 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
                 if glyph in symbols[xref]:
                     continue
                 old = mapping.get(glyph, "\ufffd")
-                if not digits_or_punctuation(old) and (old == "\ufffd" or score >= 0.88):
+                if not digits_or_punctuation(old) and (unknown(old) or score >= 0.88):
                     evidence[xref, glyph][char].add(tuple(glyphs))
     return maps, evidence, occurrences, symbols
 
 
 def repair(source, output, first, last, minimum, font_pattern, expected,
-           recheck=False, notify=lambda message: None, progress=lambda value, message: None):
+           recheck=False, notify=lambda message: None, progress=lambda value, message: None,
+           reference_fonts=()):
     if output.exists() or source.resolve() == output.resolve():
         raise ValueError("Choose a new output PDF path.")
     with fitz.open(source) as original, fitz.open(source) as sample:
@@ -249,9 +325,11 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
         sample.select(list(range(first - 1, last)))
         notify("正在加载本地 OCR 模型…")
         ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2, print_verbose=False)
-        maps, evidence, occurrences, symbols = collect_evidence(
-            sample, ocr, minimum, font_pattern, recheck, first, progress
-        )
+        with ExitStack() as stack:
+            references = load_references(stack, reference_fonts)
+            maps, evidence, occurrences, symbols = collect_evidence(
+                sample, ocr, minimum, font_pattern, recheck, first, progress, references
+            )
         fixed = set()
         updates = {}
         for xref, mapping in maps.items():
@@ -263,7 +341,7 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
                     continue
                 char, contexts = next(iter(readings.items()))
                 old = mapping.get(glyph, "\ufffd")
-                if old == "\ufffd" or (old.isspace() and glyph in symbols.get(xref, {})) or (
+                if (unknown(old) and not old.isspace()) or (old.isspace() and glyph in symbols.get(xref, {})) or (
                     recheck and old != char and len(contexts) >= 2 and not digits_or_punctuation(old)
                 ):
                     additions[glyph] = char
@@ -321,6 +399,8 @@ def main():
     parser.add_argument("--min-score", type=float, default=0.88)
     parser.add_argument("--font", default=".", help="Regular expression for the PDF font name.")
     parser.add_argument("--recheck", action="store_true", help="Check existing mappings for wrong characters.")
+    parser.add_argument("--reference-font", action="append", type=Path, default=[],
+                        help="Optional TrueType font for verified matching of embedded outlines.")
     parser.add_argument("--expect", action="append", default=[], metavar="PAGE:TEXT")
     args = parser.parse_args()
     try:
@@ -332,7 +412,8 @@ def main():
             page < first or (last is not None and page > last) or not phrase.strip() for page, phrase in expected
         ):
             raise ValueError("Invalid score or expected text outside sample range.")
-        repair(args.source, args.output, first, last, args.min_score, re.compile(args.font), expected, recheck=args.recheck)
+        repair(args.source, args.output, first, last, args.min_score, re.compile(args.font), expected, recheck=args.recheck,
+               reference_fonts=args.reference_font)
     except (ValueError, OSError, re.error, pikepdf.PdfError) as error:
         parser.exit(1, f"{error}\n")
 
