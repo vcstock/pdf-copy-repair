@@ -10,6 +10,7 @@ from io import BytesIO
 from math import ceil, isfinite
 from pathlib import Path
 import re
+from struct import error as StructError
 import unicodedata
 
 import fitz
@@ -146,7 +147,7 @@ def embedded_font_info(doc, xref):
                             reverse[glyph].add(unicodedata.normalize("NFC", chr(codepoint)))
         return name, {glyph: next(iter(chars)) for glyph, chars in reverse.items()
                       if len(chars) == 1 and digits_or_punctuation(next(iter(chars)))}
-    except (RuntimeError, ValueError, TTLibError, KeyError):
+    except (RuntimeError, ValueError, TTLibError, KeyError, StructError):
         return name, {}
 
 
