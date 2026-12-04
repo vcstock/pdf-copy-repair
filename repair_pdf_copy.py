@@ -7,11 +7,13 @@ Example: python scripts/repair_pdf_copy.py input.pdf sample.pdf --pages 1-2 --ex
 import argparse
 from collections import defaultdict
 from io import BytesIO
+from math import ceil, isfinite
 from pathlib import Path
 import re
 
 import fitz
 import pikepdf
+from PIL import Image, ImageOps
 from rapidocr_onnxruntime import RapidOCR
 
 
@@ -74,6 +76,21 @@ def cmap(mapping):
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+def recognize_crop(ocr, pixmap):
+    # PP-OCR's convolution needs a minimum width after height normalization.
+    model_height = ocr.text_rec.rec_image_shape[1]
+    minimum_width = ceil(8 * pixmap.height / model_height)
+    if pixmap.width < minimum_width:
+        padding = minimum_width - pixmap.width
+        image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+        image = ImageOps.expand(image, (padding // 2, 0, padding - padding // 2, 0),
+                                fill="white")
+        with BytesIO() as buffer:
+            image.save(buffer, format="PNG")
+            return ocr(buffer.getvalue(), use_det=False, use_cls=False)
+    return ocr(pixmap.tobytes("png"), use_det=False, use_cls=False)
+
+
 def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
     maps = {}
     evidence = defaultdict(lambda: defaultdict(set))
@@ -111,13 +128,16 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress):
                 continue
 
             rect = fitz.Rect(span["bbox"])
-            pad = span["size"] * 0.12
+            size = span["size"]
+            if not isfinite(size) or size <= 0 or not all(map(isfinite, rect)):
+                continue
+            pad = size * 0.12
             rect += (-pad, -pad, pad, pad)
-            scale = min(8, max(2, 56 / span["size"]))
+            scale = min(8, max(2, 56 / size))
             pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=rect, annots=False)
             if not pixmap.width or not pixmap.height:
                 continue
-            result, _ = ocr(pixmap.tobytes("png"), use_det=False, use_cls=False)
+            result, _ = recognize_crop(ocr, pixmap)
             if not result or len(result) != 1:
                 continue
             recognized, score = result[0]
