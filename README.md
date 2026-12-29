@@ -26,6 +26,6 @@ Windows EXE 可以接收一个 PDF 文件路径，例如把文件拖到 EXE 图�
 .\.venv\Scripts\python.exe repair_pdf_copy.py input.pdf fixed.pdf --pages 1-2 --min-score 0.79 --recheck
 ```
 
-当前支持使用 Identity-H 编码及恒等字形映射的部分 TrueType 复合字体。复杂映射、扫描件和转曲文字可能无法处理。OCR 推断的文字可能有误，复制重要内容后应核对。
+支持使用 Identity-H 编码及恒等字形映射的部分 TrueType 复合字体，也支持缺少 ToUnicode 映射、使用自定义单字节编码的部分 Type 1C（CFF）嵌入字体。复杂映射、扫描件和转曲文字可能无法处理。OCR 推断的文字可能有误，复制重要内容后应核对。
 
 [**经济管理文库-研究报告 · 企业管理 · 论文资料**](https://hy.chnmc.com/)

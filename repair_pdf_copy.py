@@ -5,7 +5,7 @@ Example: python scripts/repair_pdf_copy.py input.pdf sample.pdf --pages 1-2 --ex
 """
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 from io import BytesIO
 from math import ceil, isfinite
@@ -19,6 +19,8 @@ import unicodedata
 import fitz
 import pikepdf
 from PIL import Image, ImageOps
+from fontTools.agl import toUnicode
+from fontTools.cffLib import CFFFontSet
 from fontTools.ttLib import TTCollection, TTFont, TTLibError
 from rapidocr_onnxruntime import RapidOCR
 
@@ -91,19 +93,19 @@ def identity_font(doc, xref):
     )
 
 
-def cmap(mapping):
+def cmap(mapping, code_bytes=2):
     lines = [
         "/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
         "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
         "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def",
-        "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange",
+        "1 begincodespacerange", f"<{'00' * code_bytes}> <{'FF' * code_bytes}>", "endcodespacerange",
     ]
     pairs = sorted(mapping.items())
     for start in range(0, len(pairs), 100):
         batch = pairs[start:start + 100]
         lines.append(f"{len(batch)} beginbfchar")
         for code, chars in batch:
-            lines.append(f"<{code:04X}> <{chars.encode('utf-16-be').hex().upper()}>")
+            lines.append(f"<{code:0{code_bytes * 2}X}> <{chars.encode('utf-16-be').hex().upper()}>")
         lines.append("endbfchar")
     lines.extend(["endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end"])
     return ("\n".join(lines) + "\n").encode("ascii")
@@ -406,6 +408,140 @@ def collect_evidence(doc, ocr, minimum, font_pattern, recheck, first, progress, 
     return maps, evidence, occurrences, symbols, verified
 
 
+def cff_updates(doc, ocr, minimum, font_pattern, progress, first):
+    """Recover one-byte PDF encodings from CFF glyph names and line OCR."""
+    fonts = {}
+    programs = {}
+    evidence = defaultdict(Counter)
+    seen_contexts = set()
+    used = defaultdict(list)
+    glyph_samples = defaultdict(list)
+    for page in doc:
+        progress(72 * page.number / len(doc), f"分析第 {first + page.number} 页的 CFF 字体…")
+        face_charsets = defaultdict(set)
+        for xref, extension, kind, base, *_ in page.get_fonts(full=True):
+            if extension != "cff" or kind != "Type1":
+                continue
+            face = re.sub(r"^[A-Z]{6}\+", "", base)
+            if not font_pattern.search(face):
+                continue
+            if xref not in fonts:
+                fonts[xref] = None
+                if doc.xref_get_key(xref, "ToUnicode")[0] != "null":
+                    continue
+                encoding = doc.xref_get_key(xref, "Encoding/Differences")[1]
+                if not encoding.startswith("["):
+                    continue
+                differences = {}
+                code = 256
+                for token in re.findall(r"/[^/\s\[\]]+|[0-9]+", encoding):
+                    if token.startswith("/"):
+                        if code < 256:
+                            differences[code] = token[1:]
+                        code += 1
+                    else:
+                        code = int(token)
+                data = doc.extract_font(xref)[3]
+                try:
+                    if data not in programs:
+                        cff = CFFFontSet()
+                        cff.decompile(BytesIO(data), None)
+                        programs[data] = tuple(cff[cff.fontNames[0]].charset)
+                    fonts[xref] = face, programs[data], differences
+                except (OSError, ValueError, IndexError, KeyError, StructError, TTLibError):
+                    continue
+            if fonts[xref]:
+                face_charsets[face].add(fonts[xref][1])
+        if not face_charsets or page.rotation:
+            continue
+        for span in page.get_texttrace():
+            face = span["font"]
+            charsets = face_charsets.get(face)
+            if not charsets or span["type"] != 0 or span["dir"][0] < 0.999:
+                continue
+            for line in text_lines(span):
+                names = []
+                for _, gid, *_ in line["chars"]:
+                    options = {charset[gid] for charset in charsets if 0 < gid < len(charset)}
+                    names.append(next(iter(options)) if len(options) == 1 else "")
+                for name, (_, _, _, bounds) in zip(names, line["chars"]):
+                    if not name or toUnicode(name):
+                        continue
+                    key = face, name
+                    used[page.number].append(key)
+                    if len(glyph_samples[key]) < 3:
+                        rect = fitz.Rect(bounds)
+                        if 0.8 * rect.height <= rect.width <= 1.3 * rect.height and rect.height > 0:
+                            if not any(item[0] == page.number for item in glyph_samples[key]):
+                                glyph_samples[key].append((page.number, rect))
+                if not names or not all(names) or all(toUnicode(name) for name in names):
+                    continue
+                context = face, tuple(names)
+                if context in seen_contexts:
+                    continue
+                scale = min(8, max(2, 56 / line["size"])) if line["size"] > 0 else 2
+                pad = line["size"] * 0.12
+                rect = fitz.Rect(line["bbox"]) + (-pad, -pad, pad, pad)
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=rect, annots=False)
+                if not pix.width or not pix.height:
+                    continue
+                result, _ = recognize_crop(ocr, pix)
+                if not result or result[0][1] < minimum:
+                    continue
+                chars = [char for char in result[0][0] if not char.isspace()]
+                aligned = [name for name in names if not toUnicode(name).isspace()]
+                if len(chars) != len(aligned):
+                    continue
+                anchors = [(toUnicode(name), char) for name, char in zip(aligned, chars) if toUnicode(name)]
+                if any(actual.isalnum() and actual != predicted for actual, predicted in anchors):
+                    continue
+                seen_contexts.add(context)
+                for name, char in zip(aligned, chars):
+                    if not toUnicode(name) and not unknown(char):
+                        evidence[face, name][char] += 1
+
+    decoded = {}
+    for key, votes in evidence.items():
+        ranked = votes.most_common(2)
+        if len(ranked) == 1 or ranked[0][1] >= 3 * ranked[1][1]:
+            decoded[key] = ranked[0][0]
+    # Retry unresolved full-width glyphs individually when line OCR cannot align them.
+    pending = [(key, crops) for key, crops in glyph_samples.items() if key not in decoded]
+    for index, (key, crops) in enumerate(pending):
+        if index % 20 == 0:
+            progress(72 + 16 * index / len(pending), f"复核 CFF 字形 {index}/{len(pending)}…")
+        readings = []
+        for page_number, rect in crops:
+            scale = min(12, max(2, 52 / rect.height))
+            pix = doc[page_number].get_pixmap(
+                matrix=fitz.Matrix(scale, scale), clip=rect, annots=False
+            )
+            if not pix.width or not pix.height:
+                continue
+            result, _ = recognize_crop(ocr, pix)
+            if not result:
+                continue
+            char, score = result[0]
+            char = char.strip()
+            if len(char) == 1 and not unknown(char) and score >= max(minimum, 0.90):
+                readings.append((char, score))
+        if readings and len({char for char, _ in readings}) == 1 and (
+            len(readings) >= 2 or readings[0][1] >= 0.98
+        ):
+            decoded[key] = readings[0][0]
+
+    updates = {}
+    for xref, info in fonts.items():
+        if not info:
+            continue
+        face, _, differences = info
+        mapping = {code: text for code, name in differences.items()
+                   if (text := toUnicode(name) or decoded.get((face, name)))}
+        if mapping:
+            updates[xref] = cmap(mapping, code_bytes=1)
+    return updates, used, decoded
+
+
 def repair(source, output, first, last, minimum, font_pattern, expected,
            recheck=False, notify=lambda message: None, progress=lambda value, message: None,
            reference_fonts=()):
@@ -418,15 +554,24 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
         sample.select(list(range(first - 1, last)))
         notify("正在加载本地 OCR 模型…")
         ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2, print_verbose=False)
+        has_cff = any(ext == "cff" and kind == "Type1"
+                      for page in sample for _, ext, kind, *_ in page.get_fonts(full=True))
+        updates, cff_used, cff_decoded = {}, defaultdict(list), {}
+        font_progress = progress
+        if has_cff:
+            updates, cff_used, cff_decoded = cff_updates(
+                sample, ocr, minimum, font_pattern,
+                lambda value, message: progress(value * 0.8, message), first,
+            )
+            font_progress = lambda value, message: progress(72 + value * 0.2, message)
         with ExitStack() as stack:
             references = load_references(stack, reference_fonts)
             notify("正在匹配本机字体…")
             local_fonts = LocalFonts(stack)
             maps, evidence, occurrences, symbols, verified = collect_evidence(
-                sample, ocr, minimum, font_pattern, recheck, first, progress, references, local_fonts
+                sample, ocr, minimum, font_pattern, recheck, first, font_progress, references, local_fonts
             )
         fixed = set()
-        updates = {}
         for xref, mapping in maps.items():
             if mapping is None:
                 continue
@@ -446,8 +591,8 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
                 continue
             updates[xref] = cmap(mapping | additions)
             fixed.update((xref, glyph) for glyph in additions)
-        if not fixed:
-            raise ValueError("No unambiguous mappings recovered for the supported fonts.")
+        if not updates:
+            raise ValueError("未找到可确认的字符映射。请检查选定页是否仍有复制乱码，或尝试提供对应的参考字体。")
 
         output.parent.mkdir(parents=True, exist_ok=True)
         progress(90, "正在生成 PDF…")
@@ -472,7 +617,10 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
                 ):
                     raise ValueError(f"Rendering differs on source page {first + index}.")
                 missing = occurrences[index]
-                recovered = sum(pair in fixed for pair in missing)
+                recovered = sum(pair in fixed for pair in missing) + sum(
+                    pair in cff_decoded for pair in cff_used[index]
+                )
+                missing = missing + cff_used[index]
                 recovered_total += recovered
                 missing_total += len(missing)
                 print(f"Page {first + index}: pixels identical; {recovered}/{len(missing)} "
@@ -485,7 +633,7 @@ def repair(source, output, first, last, minimum, font_pattern, expected,
         # Exclusive creation prevents replacement if another process creates the path.
         with output.open("xb") as stream:
             stream.write(candidate)
-        return last - first + 1, recovered_total, missing_total, len(fixed)
+        return last - first + 1, recovered_total, missing_total, len(fixed) + len(cff_decoded)
 
 
 def main():
